@@ -6,6 +6,9 @@ of four contrastively fine-tuned retrieval encoders (CLIP, BLIP-2,
 LLaVA-OneVision 0.5B, MedGemma 4B) feeding frozen base generators, on
 identical seeded test samples of MIMIC-CXR and ROCOv2.
 
+Try out the model https://itc-nlp-medvx.rd.tuni.fi/report/
+
+
 ## Layout
 
 One self-contained folder per retrieval model — each holds a complete copy of

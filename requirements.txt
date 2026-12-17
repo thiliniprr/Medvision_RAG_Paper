@@ -1,0 +1,12 @@
+# MedVision study environment (training + evaluation).
+# Python >= 3.10. Install PyTorch first, matching your CUDA version:
+#   https://pytorch.org/get-started/locally/
+torch>=2.1
+transformers>=4.44
+peft>=0.11
+datasets>=2.19
+faiss-cpu>=1.7.4        # or faiss-gpu / a cluster module build
+pillow
+numpy
+nltk>=3.8               # METEOR; run: python -m nltk.downloader wordnet omw-1.4
+bert-score>=0.3.13      # BERTScore (FacebookAI/roberta-large)

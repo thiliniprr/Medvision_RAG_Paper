@@ -1,0 +1,18 @@
+#!/bin/bash
+# ════════════════════════════════════════════════════════════════════
+#  Submit <model>'s two configurations (mimic, roco) FROM THIS FOLDER.
+#
+#  This folder is self-contained: its own code, its own runs/, its own
+#  logs. A job submitted here can never read or write another model's
+#  folder. Walltimes are ~2x the estimate — billing is per hour USED,
+#  not per hour requested, so the margin costs nothing.
+#
+#  Usage:  bash submit.sh            # submit both configurations
+#          bash submit.sh --dry-run  # show the plan only
+# ════════════════════════════════════════════════════════════════════
+set -eu
+cd "$(dirname "$0")"
+export MEDVISION_MICRO_SCALE="${MEDVISION_MICRO_SCALE:-1}"
+export MEDVISION_MICRO_SCALE_STAGE2="${MEDVISION_MICRO_SCALE_STAGE2:-1}"
+export TIME_<model>_mimic=10:00:00 TIME_<model>_roco=10:00:00
+exec bash submit_study.sh --site=roihu --only="<model>:mimic <model>:roco" "$@"

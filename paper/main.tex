@@ -1,0 +1,966 @@
+\documentclass[sigconf,nonacm]{acmart}
+
+% ================================================================
+% Packages
+% ================================================================
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{amsmath}
+\usepackage{multirow}
+\usepackage{enumitem}
+\usepackage{subcaption}
+\usepackage{balance}
+
+% ================================================================
+% Metadata
+% ================================================================
+\settopmatter{printacmref=false}
+\renewcommand\footnotetextcopyrightpermission[1]{}
+\pagestyle{plain}
+\emergencystretch=1.5em
+
+\begin{document}
+
+% ================================================================
+% Title and Authors
+% ================================================================
+\title{Evidence-Grounded Multimodal Radiology Report Generation with a CLIP--FAISS--MedGemma Architecture}
+
+\author{Nadeesha Perera}
+\affiliation{%
+  \institution{Tampere University}
+  \city{Tampere}
+  \country{Finland}
+}
+\email{nadeesha.perera@tuni.fi}
+
+\author{Alli Raittinen}
+\affiliation{%
+  \institution{Tampere University}
+  \city{Tampere}
+  \country{Finland}
+}
+\email{alli.raittinen@tuni.fi}
+
+\author{Muhammed Waseem}
+\affiliation{%
+  \institution{Tampere University}
+  \city{Tampere}
+  \country{Finland}
+}
+\email{muhammad.waseem@tuni.fi}
+
+\author{Jyrki Nummenmaa}
+\affiliation{%
+  \institution{Tampere University}
+  \city{Tampere}
+  \country{Finland}
+}
+\email{jyrki.nummenmaa@tuni.fi}
+
+\author{Kostas Stefanidis}
+\affiliation{%
+  \institution{Tampere University}
+  \city{Tampere}
+  \country{Finland}
+}
+\email{konstantinos.stefanidis@tuni.fi}
+
+% ================================================================
+% Abstract
+% ================================================================
+\begin{abstract}
+Automated radiology report generation requires systems that are clinically accurate and operationally transparent: a clinician must be able to see the evidence a report was written from. This work presents the design, implementation, and evaluation of a deployed retrieval-augmented pipeline in which a CLIP encoder, fine-tuned on MIMIC-CXR and ROCOv2, embeds a query image; a FAISS index returns the three most similar published cases; and a frozen MedGemma~4B-IT writes a structured report using those cases as few-shot examples, shown to the user alongside the report.
+
+We compare four retrieval encoders---fine-tuned CLIP, BLIP-2, LLaVA-OneVision, and MedGemma---under one protocol: each encoder is contrastively fine-tuned, indexed with FAISS, and paired with a frozen base generator, and every pipeline is evaluated on the same seeded 2{,}500-report test samples of MIMIC-CXR and ROCOv2, with few-shot and zero-shot generation scored by lexical (ROUGE-L, METEOR, CIDEr, BERTScore) and clinical metrics (RadGraph-XL F1, RaTEScore, entity-level hallucination and omission rates). Three findings stand out. First, retrieval quality tracks encoder strength---under an identical 3-epoch budget, fine-tuned MedGemma reaches i2t Recall@1 of 0.146 on MIMIC-CXR while fine-tuned CLIP stays near chance---yet generation quality changes far less: with the same MedGemma generator, the best retriever improves ROUGE-L by 10\% and RadGraph-XL F1 by 12--14\% over the weakest. Second, retrieval grounding is existential for a non-instruction-tuned generator: base BLIP-2 produced empty output on all 5{,}000 zero-shot cases but usable reports few-shot. Third, weak retrieval can fall below the zero-shot baseline on clinical F1, so retrieved cases help only when retrieval clears a quality bar. The deployed CLIP+MedGemma configuration trades about 10\% of the attainable report quality for a retriever that fine-tunes in minutes rather than hours, fitting the whole pipeline on one 16~GB card.
+\end{abstract}
+
+\keywords{radiology report generation, retrieval-augmented generation, vision--language models, CLIP, FAISS, MedGemma, hallucination}
+
+\maketitle
+
+% ================================================================
+% 1. Introduction
+% ================================================================
+\section{Introduction}
+\label{sec:introduction}
+
+Interpreting medical images is a critical and time-consuming task in clinical practice. Automated radiology report generation has emerged as a promising application of deep learning \cite{li2023dynamic, chen2020generating}, with the potential to reduce reporting latency, mitigate inter-observer variability, and support resource-constrained healthcare settings.
+
+Deploying such systems involves challenges beyond model accuracy. Clinical AI requires \emph{traceability} of predictions with supporting evidence, \emph{reproducibility} of experimental configurations, and \emph{governance} mechanisms that ensure responsible use \cite{mitchell2019model}. These requirements are acute in retrieval-augmented generation (RAG), where report quality depends on the retrieval stage and clinicians need to inspect retrieved evidence to assess a report's reliability.
+
+Contrastive vision--language models such as CLIP \cite{radford2021learning} transfer well zero-shot, but the domain gap between natural images and radiographs limits pre-trained CLIP in clinical retrieval \cite{zhang2023biomedclip}. How much domain-adaptive fine-tuning of the \emph{retriever} matters once the \emph{generator} is a strong medical VLM is, however, an open empirical question---and the one a deployer must answer, because the retriever's size dictates the training budget and the serving footprint.
+
+\textbf{Motivation.} This work is motivated by two needs: \emph{domain-adapted} image--text alignment that captures medical content beyond surface-level visual similarity, and \emph{clinically grounded} report generation that shows the evidence each report was written from, so that the whole pipeline can be traced and reproduced. The deployed setting sharpens both into engineering constraints: the system must run on a single 16~GB GPU, answer in seconds, keep MIMIC-CXR content out of the public gallery, and leave an auditable record of every report.
+
+\textbf{Research questions.}
+\begin{enumerate}[leftmargin=*,nosep]
+    \item[RQ1.] How does the choice of fine-tuned retrieval encoder affect cross-modal retrieval quality, and how much of that difference survives into the generated reports?
+    \item[RQ2.] Does retrieval-augmented few-shot generation improve factual F1 and reduce entity-level hallucination and omission rates over zero-shot generation from the same base model?
+\end{enumerate}
+
+\textbf{Contributions.} (1) A \textbf{deployed software system} for retrieval-augmented radiology report generation: a fine-tuned CLIP encoder embeds the query image, a FAISS index returns the three most similar published cases, and MedGemma~4B-IT writes a structured report (\emph{Examination}, \emph{Findings}, \emph{Impression}) using those cases as few-shot examples. The public web application shows every report next to the cases it was based on, and the research team can edit, save and rate reports. (2) A \textbf{controlled comparison} of four retrieval encoders (CLIP, BLIP-2, LLaVA-OneVision, MedGemma), each contrastively fine-tuned under the same two-corpus protocol and paired with frozen base generators, evaluated on \emph{identical} seeded test samples of MIMIC-CXR and ROCOv2 with paired cross-modal retrieval metrics (Recall@1/3/5 in both directions), lexical and clinical report metrics (RadGraph-XL F1, RaTEScore, hallucination and omission rates), training cost and inference latency. The comparison doubles as a retrieval-strength ablation for the fixed MedGemma generator, from no retrieval (zero-shot), through near-chance retrieval (CLIP), to strong retrieval (MedGemma).
+
+\textbf{Paper organisation.} Section~\ref{sec:methodology} describes the deployed system---datasets, components, encoder fine-tuning, indexing and retrieval, report generation, design rationale, and the web application---and the comparison pipelines evaluated for completeness. Section~\ref{sec:evaluation} defines the protocol and metrics and reports the results. Section~\ref{sec:discussion} discusses the findings, Section~\ref{sec:threats} the threats to validity, Section~\ref{sec:related} related work; Section~\ref{sec:conclusion} concludes and Section~\ref{sec:availability} gives availability.
+
+% ================================================================
+% 2. System Design and Methodology
+% ================================================================
+\section{System Design and Methodology}
+\label{sec:methodology}
+
+Figure~\ref{fig:architecture} presents the overall architecture. Encoding, indexing, retrieval, generation and presentation are separate layers with explicit interfaces.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\linewidth]{pipeline_architecture.pdf}
+\caption{High-level architecture of the RAG pipeline. A query image is encoded by a fine-tuned vision encoder, matched against a FAISS index of training cases, and the top-3 cases are passed with the query image to a frozen VLM for few-shot report generation; zero-shot generation omits the retrieved cases. A governance layer provides audit logging, retrieval provenance, and experiment traceability.}
+\label{fig:architecture}
+\end{figure*}
+
+\subsection{Design Principles}
+The architecture follows five design principles:
+\begin{enumerate}[leftmargin=*,nosep]
+    \item \textbf{Separation of concerns:} encoding, retrieval, generation and presentation are independent modules with explicit interfaces.
+    \item \textbf{Configuration-driven behaviour:} model paths, the gallery, the number of retrieved cases, similarity thresholds and generation limits are set in one configuration object whose defaults can be overridden by environment variables, so the same code runs on the development clusters and the public server.
+    \item \textbf{Retrieval provenance:} every report is returned together with the cases that informed it, including their images, captions, source datasets and similarity scores.
+    \item \textbf{Strategy extensibility:} retrieval enhancements and generation modes can be added without modifying existing modules.
+    \item \textbf{Governance by design:} consent, access control and record keeping are part of the architecture rather than additions to the interface.
+\end{enumerate}
+
+\subsection{Datasets}
+\textbf{MIMIC-CXR} is a publicly available dataset of over 370{,}000 chest radiographs and 227{,}000 associated radiology reports, compiled from imaging studies at the Beth Israel Deaconess Medical Center emergency department and de-identified under HIPAA Safe Harbor requirements \cite{johnson2019mimic}. Each study typically includes frontal and lateral views, and every image is paired with a semi-structured report written by board-certified clinicians. MIMIC-CXR is a standard benchmark for multimodal medical retrieval and tests whether a model can align complex clinical language with highly standardised chest imaging. Access requires credentialed approval and a data use agreement that does not permit redistribution, so MIMIC-CXR images are used for training and evaluation but are never shown in the public application.
+
+Radiology Objects in Context (\textbf{ROCO}) was constructed by retrieving image--caption pairs from the open-access biomedical literature in PubMed Central; it contains over 81{,}000 radiology images across modalities (X-ray, CT, MRI, ultrasound), each with a caption, keywords and UMLS concept identifiers \cite{pelka2018roco}. We use its second release, \textbf{ROCOv2}, which extends the collection with official train/validation/test splits \cite{rueckert2024rocov2}. Its broad modality coverage tests cross-modality generalisation, and its open licence allows display, so ROCO/ROCOv2 form the gallery of the public application.
+
+The two corpora test retrieval under different conditions: one standardised modality with a conventionalised clinical vocabulary versus many modalities and body regions with heterogeneous captions written for publications. A model that performs well on both is unlikely to be exploiting the conventions of either.
+
+\subsection{Component Overview}
+Table~\ref{tab:components} summarises the principal components of the deployed system, their responsibilities and their technologies.
+
+\begin{table}[t]
+\caption{System components and their responsibilities}
+\label{tab:components}
+\centering
+\small
+\begin{tabular}{@{}p{2.1cm}p{3.3cm}p{2.1cm}@{}}
+\toprule
+\textbf{Component} & \textbf{Responsibility} & \textbf{Technology} \\
+\midrule
+Image encoder & Fine-tuned CLIP image encoder with projection head, frozen at inference & PyTorch, OpenCLIP \\
+\addlinespace
+Gallery index & Nearest-neighbour search over PCA-whitened embeddings & FAISS \\
+\addlinespace
+Gallery store & Thumbnails, captions and source of each indexed case & Local files \\
+\addlinespace
+Input check & Rejects uploads that are not medical images & MedGemma 4B-IT \\
+\addlinespace
+Report generator & Few-shot report from the three retrieved cases & MedGemma 4B-IT \\
+\addlinespace
+Inference API & Model loading, retrieval and generation behind HTTP endpoints & Python \\
+\addlinespace
+Web interface & Upload, consent, case display, report review & Streamlit \\
+\addlinespace
+Report store & Saved reports, edits and feedback & JSON Lines \\
+\addlinespace
+Web server & HTTPS termination and routing & nginx \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Data Flow}
+A report request proceeds as follows:
+\begin{enumerate}[leftmargin=*,nosep]
+    \item The user accepts the research-use disclaimer and uploads an anonymised image (PNG, JPG or DICOM, at most 10~MB).
+    \item MedGemma checks that the upload is a medical image. If it is not, the request stops with an explanation.
+    \item The fine-tuned CLIP encoder produces an $\ell_2$-normalised embedding, which is mapped into the whitened index space.
+    \item FAISS returns the three nearest gallery cases with their cosine similarities. If even the best match falls below 0.60, a caution note is attached to the result.
+    \item The three cases (image, caption and similarity) and the query image are assembled into a few-shot prompt, and MedGemma writes the report.
+    \item The report is parsed into its three sections and returned with the retrieved cases to the interface, where it can be reviewed.
+\end{enumerate}
+
+\subsection{Retriever Fine-Tuning}
+\label{sec:finetuning}
+
+\subsubsection{Motivation for Domain Adaptation}
+Pre-trained CLIP models encode visual--semantic relationships learned from web-scale natural image--text pairs. Medical images differ fundamentally in visual characteristics (greyscale, subtle density variations, standardised positioning) and textual conventions (structured reports, clinical terminology, negation patterns). We hypothesise that domain-specific fine-tuning improves both retrieval precision and downstream report quality; Section~\ref{sec:retrieval-results} tests this directly.
+
+\subsubsection{Training Objective}
+Each retrieval encoder is fine-tuned with a symmetric contrastive (InfoNCE) objective \cite{radford2021learning, oord2018infonce} over $\ell_2$-normalised image embeddings $v_i$ and text embeddings $t_i$ with a learnable temperature $\tau$. For the deployed CLIP retriever the loss is a composite of three objectives:
+\begin{equation}
+\mathcal{L}_{\text{total}} = \lambda_1 \mathcal{L}_{\text{CLIP}} +
+\lambda_2 \mathcal{L}_{\text{concept}} +
+\lambda_3 \mathcal{L}_{\text{proj}}
+\label{eq:total_loss}
+\end{equation}
+where $\mathcal{L}_{\text{CLIP}}$ is the standard CLIP loss, and the concept loss encourages clinically meaningful structure by penalising distance between images that share a medical concept (e.g., \emph{cardiomegaly}, \emph{pleural effusion}):
+\begin{equation}
+\mathcal{L}_{\text{concept}} = \frac{1}{|\mathcal{P}|}
+\sum_{(i,j) \in \mathcal{P}} \max(0, \delta - \text{sim}(v_i, v_j))
+\label{eq:concept_loss}
+\end{equation}
+with $\mathcal{P}$ the set of image pairs sharing at least one concept and $\delta$ a margin. The projection loss regularises the projection head to preserve the neighbourhood structure of the original embedding space:
+\begin{equation}
+\mathcal{L}_{\text{proj}} = \left\| \text{sim}_{\text{proj}} - \text{sim}_{\text{orig}} \right\|_F^2 ,
+\label{eq:proj_loss}
+\end{equation}
+where $\text{sim}_{\text{proj}}$ and $\text{sim}_{\text{orig}}$ are the pairwise similarity matrices in the projected and original spaces, with weights $(\lambda_1,\lambda_2,\lambda_3) = (1.0, 0.3, 0.1)$ and margin $\delta = 0.2$. The larger comparison encoders (BLIP-2, LLaVA-OneVision~0.5B, MedGemma~4B) attach lightweight projection heads to their own vision and text towers, adapted with the same contrastive objective through low-rank adapters (LoRA, $r{=}32$, $\alpha{=}64$) on the backbone.
+
+\subsubsection{Training Configuration}
+Table~\ref{tab:training_config} summarises the shared fine-tuning protocol. All four retrievers train the identical fixed 3-epoch budget on identical hardware, which Section~\ref{sec:training-results} shows is sufficient for smooth convergence at this corpus size. Checkpoint selection is by best validation loss in every case.
+
+\begin{table}[t]
+\caption{Retriever fine-tuning protocol (shared unless noted)}
+\label{tab:training_config}
+\centering
+\small
+\begin{tabular}{@{}ll@{}}
+\toprule
+\textbf{Parameter} & \textbf{Value} \\
+\midrule
+Deployed retriever & OpenCLIP ViT-B/32 \\
+Image resolution & $224 \times 224$ \\
+Micro-batch $\times$ accum.\ (eff.\ 32) & $16 \times 2$; CLIP $32 \times 1$ \\
+Stage-1 learning rate & $2 \times 10^{-4}$ \\
+Optimiser & AdamW \\
+Epoch budget & 3 \\
+Temperature $\tau$ (initial) & 0.07 (learnable) \\
+LoRA rank / $\alpha$ (large encoders) & 32 / 64 \\
+CLIP loss weights ($\lambda_1,\lambda_2,\lambda_3$) & 1.0, 0.3, 0.1 \\
+Concept margin $\delta$ & 0.2 \\
+Max text length & 512 tokens \\
+Seed & 42 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsubsection{Data Augmentation}
+Training images undergo random horizontal flip ($p{=}0.5$), random rotation ($\pm 10^{\circ}$), random resized crop (scale $0.8$--$1.0$), colour jitter (brightness $0.1$, contrast $0.1$) and Gaussian blur ($p{=}0.2$, $\sigma \in [0.1, 2.0]$). Captions are used without augmentation; we rely on the natural variability in clinical phrasing.
+
+\subsection{Indexing and Retrieval}
+\label{sec:indexing}
+
+\subsubsection{FAISS Index}
+The image embeddings of the training split (21{,}443 per corpus) are indexed with FAISS \cite{johnson2019billion}. For collections under 50{,}000 images an exact inner-product index (\texttt{IndexFlatIP}) is used, which is the configuration evaluated here; for larger galleries the system falls back to an IVF-PQ index ($n_{\text{list}}{=}100$ inverted lists, $n_{\text{probe}}{=}10$, $m{=}32$ sub-vectors at 8 bits) for sub-linear search. A PCA whitening transform is applied before indexing and to every query.
+
+The public application searches a derived index that keeps only the ROCO and ROCOv2 rows of the full index, built by copying the stored vectors rather than re-encoding images. As a second safeguard, the search discards any result whose source is not in a configured list of permitted datasets, so MIMIC-CXR cases cannot be returned even if the full index is loaded by mistake. Gallery thumbnails are stored locally and named by their row in the index, so the image shown to the user and to MedGemma is always the one that was retrieved.
+
+\subsubsection{Retrieval Enhancements}
+The experimental pipeline provides three optional enhancements. \emph{Query expansion} uses Rocchio-style pseudo-relevance feedback \cite{chum2007total}: the top $K_f$ results of an initial search are averaged and blended with the query,
+\begin{equation}
+\hat{q} = \frac{\alpha\, q + \beta\, \bar{v}}{\left\| \alpha\, q + \beta\, \bar{v} \right\|_2},
+\qquad \bar{v} = \frac{1}{K_f}\sum_{i=1}^{K_f} v_i
+\label{eq:qe}
+\end{equation}
+with $\alpha = 0.7$, $\beta = 0.3$ and $K_f = 3$ feedback cases from the top 10. \emph{Re-ranking} retrieves a larger candidate pool and re-scores it with exact cosine similarity in double precision \cite{zhong2017re}. \emph{Multimodal queries} combine the image embedding with an optional text embedding in a weighted sum. The deployed report generator uses none of these: it takes the three nearest cases from a single search, which keeps the retrieval step deterministic and its latency low.
+
+\subsection{Report Generation}
+\label{sec:report_generation}
+
+\subsubsection{Input Check}
+Before retrieval, MedGemma is asked whether the upload is a medical image (radiograph, CT, MRI, ultrasound, nuclear medicine, endoscopy, histopathology or a clinical photograph). A negative answer stops the request with a message asking for a clinical image. This prevents the system from producing a confident-looking report for a photograph, a screenshot or a document.
+
+\subsubsection{Few-Shot Generation}
+The retrieved cases are given to the generator as in-context examples, most similar first:
+{\small
+\begin{equation*}
+\text{Prompt} = [\text{Sys}] \oplus \textstyle\bigoplus_{i=1}^{K} [\text{Image}_i, \text{Caption}_i, s_i] \oplus [\text{Query}] \oplus [\text{Task}],
+\end{equation*}}
+where $s_i$ is the similarity of case $i$ and $K = 3$. The system instruction asks for a brief, factual report that describes only what is visible, without invented patient details, unseen measurements or recommendations. The task instruction asks for exactly three labelled sections---\emph{Examination} (modality, view, body region), \emph{Findings} (two to four sentences, including any abnormality and its location) and \emph{Impression} (one sentence)---and states that the similar cases are guidance only. Generation is limited to 220 new tokens. The output is parsed into its sections; if the labels are missing, the whole text is kept as the findings so no output is lost. If a case thumbnail is unavailable, that case is passed as text only.
+
+\subsubsection{Zero-Shot Baseline}
+The zero-shot mode uses the same system and task instructions with the query image alone and no retrieved cases. It is the baseline for measuring what retrieval contributes to precision, hallucination and omission. Because zero-shot generation does not depend on the retriever, it is evaluated once per generator and dataset.
+
+\subsection{Design Rationale}
+\label{sec:rationale}
+The deployed configuration reflects deliberate selections, each tested by the comparison of Section~\ref{sec:evaluation}:
+
+\textbf{A dual-encoder retriever (CLIP ViT-B/32).} Retrieval must serve interactive queries over a precomputable index. A dual encoder embeds images and texts independently, so the gallery is encoded once offline and a query costs one $\sim$150M-parameter forward pass plus an exact FAISS search---about 0.01~s together. The small backbone also makes domain adaptation routine: the retriever retrains in minutes on one workstation GPU whenever the gallery or domain shifts (Table~\ref{tab:training}).
+
+\textbf{A frozen, instruction-tuned medical generator (MedGemma 4B-IT).} MedGemma's medical pre-training provides familiarity with report structure, fewer hallucinated findings, and strong few-shot use of retrieved examples \cite{medgemma2025}. Keeping it frozen avoids fine-tuning a generation head on a small medical corpus---a step our comparison shows is unnecessary and that prior iterations found unstable---and makes every quality property attributable to either retrieval or the published model.
+
+\textbf{Decoupling retrieval from generation.} Using separate models for the two roles lets each be sized to its job: a small encoder where only embedding geometry matters, a 4B generator where language quality matters. The alternative---one backbone for both---is exactly what the BLIP-2, LLaVA-OneVision and MedGemma comparison pipelines test.
+
+\textbf{Top-3 retrieval, 220-token budget.} Three cases fit the generator's context with three case images alongside the query on a 16~GB card, keep latency in seconds, and match the diminishing returns of additional neighbours; the token cap keeps reports in the reference length range and bounds worst-case latency.
+
+\textbf{Deterministic retrieval in deployment.} Query expansion and re-ranking are available experimentally but excluded from the deployed path: a single exact search makes every report reproducible from its logged query embedding, which the provenance record requires.
+
+\textbf{Quantised serving.} On the single deployment P100 (16~GB), MedGemma is loaded with 4-bit NF4 weights \cite{dettmers2023qlora} and computes in float32; half precision is not used because Gemma~3 activations overflow in float16 and produce empty or corrupted output.
+
+\subsection{Comparison Pipelines}
+\label{sec:comparisons}
+For comparison and completeness, the deployed design is evaluated against pipelines that pair alternative fine-tuned retrievers with frozen base generators under the identical protocol. The retrievers are BLIP-2 \cite{li2023blip2}, an encoder--decoder model whose Q-Former bridges a frozen vision encoder and a frozen LLM; LLaVA-OneVision (0.5B) \cite{li2024llavaonevision}, a general-purpose decoder-only model; and MedGemma \cite{medgemma2025} itself, each contrastively fine-tuned as in Section~\ref{sec:finetuning}. Every retriever feeds base MedGemma generation (CLIP cannot generate, and MedGemma is the strongest available medical generator); BLIP-2 and LLaVA-OneVision additionally feed their own base language heads, testing whether a model's own embedding space makes its retrieved cases more usable to itself. No generation head is fine-tuned anywhere in the study. For every pipeline we record fine-tuning time and per-query latency alongside the quality metrics.
+
+\subsection{Web Application}
+\label{sec:interface}
+
+\subsubsection{Workflow}
+The system is published as the \emph{Report Generator}, one page of a public research site (Figure~\ref{fig:app}). The landing view explains the four steps (upload, retrieval of three similar cases, few-shot report, review) and shows a permanent notice that the application is a research prototype and not a diagnostic tool. Generation is enabled only after the user confirms that they understand this and that the image contains no information that identifies a person. The result view shows the query image beside the three retrieved cases, each with its source dataset, similarity score and caption, followed by the report in its three sections, labelled as an AI-generated draft that has not been reviewed by a radiologist.
+
+\subsubsection{Access Control and Records}
+Two access levels share the same page. Public visitors can generate and read reports, while the review tools, including download, are visible but disabled, and nothing they upload or generate is stored. Members of the research team sign in from the sidebar; the password is compared in constant time. Signed-in users can edit the report, save the generated or the edited version, download it as text, and rate it as accurate, partly accurate or inaccurate with an optional comment. Each action appends one record to a JSON Lines file containing the report, any edits, the rating and comment, and the three retrieved cases, so every saved report keeps its provenance. The query image is stored once, named by its SHA-256 hash, which deduplicates repeated uploads and links all records about the same image. To protect the shared GPU, each visitor has a cool-down between requests and the number of concurrent analyses is limited.
+
+\subsubsection{Deployment}
+The application runs on a single server with one NVIDIA P100 GPU (16~GB), with the quantisation choices of Section~\ref{sec:rationale}. All models and the gallery are read from local storage and the services run in offline mode, so a request never contacts an external service. The inference API and the Streamlit pages listen only on the loopback interface; nginx is the only public component and terminates HTTPS with a Let's Encrypt certificate. The services are managed by systemd and start at boot.
+
+\begin{figure*}[t]
+\centering
+\begin{subfigure}[t]{0.49\linewidth}
+  \includegraphics[width=\linewidth]{app_landing.png}
+  \caption{Landing view: disclaimer, consent and the four steps.}
+\end{subfigure}\hfill
+\begin{subfigure}[t]{0.49\linewidth}
+  \includegraphics[width=\linewidth]{app_cases.png}
+  \caption{The query image and its three most similar published cases.}
+\end{subfigure}
+
+\vspace{0.6em}
+\begin{subfigure}[t]{0.49\linewidth}
+  \includegraphics[width=\linewidth]{app_report.png}
+  \caption{The few-shot report in its three sections.}
+\end{subfigure}\hfill
+\begin{subfigure}[t]{0.49\linewidth}
+  \includegraphics[width=\linewidth]{app_review.png}
+  \caption{Review tools, disabled for public visitors.}
+\end{subfigure}
+\caption{The deployed Report Generator. Every report is shown with the retrieved cases it was written from, including their source dataset and similarity to the query.}
+\label{fig:app}
+\end{figure*}
+
+% ================================================================
+% 3. Experimental Results
+% ================================================================
+\section{Experimental Results}
+\label{sec:evaluation}
+
+\subsection{Protocol}
+\label{sec:protocol}
+\textbf{Training data.} Every retriever is fine-tuned on the same 21{,}443-pair training split of each corpus (MIMIC-CXR; ROCOv2), and the same split forms that corpus's FAISS index.
+
+\textbf{Evaluation data.} Every pipeline is evaluated on the \emph{same} test sample of each corpus: 2{,}500 image--report pairs drawn from the held-out test split (MIMIC-CXR: 4{,}596; ROCOv2: 9{,}927) with a fixed random seed, so all pipelines, modes and metrics see identical cases. Few-shot and zero-shot generation for a given generator differ only in the presence of retrieved cases.
+
+\subsection{Evaluation Metrics}
+\label{sec:metrics}
+
+\subsubsection{Retrieval Quality}
+For each retriever we report \textbf{paired cross-modal self-retrieval} on the test sample: given a test image, the rank of its own paired report among all 2{,}500 candidate reports (image$\to$text), and the reverse (text$\to$image), as Recall@1, @3 and @5, the standard cross-modal recall protocol of contrastive vision--language evaluation \cite{radford2021learning}. Chance Recall@1 is $1/2{,}500 = 0.0004$. This replaces word-overlap proxies: it is exact, symmetric, and identically defined for every encoder.
+
+\subsubsection{Report Quality}
+\begin{itemize}[leftmargin=*,nosep]
+    \item \textbf{ROUGE-L} \cite{lin2004rouge}: longest-common-subsequence overlap with the reference report (F1).
+    \item \textbf{METEOR} \cite{banerjee2005meteor}: harmonic mean of unigram precision and recall with stemming and synonym matching.
+    \item \textbf{BERTScore} \cite{zhang2019bertscore}: contextual-embedding similarity (RoBERTa-large backbone), tolerant of paraphrase.
+    \item \textbf{CIDEr} \cite{vedantam2015cider}: consensus-based TF--IDF-weighted $n$-gram similarity, emphasising informative over generic phrasing.
+    \item \textbf{Clinical F1}: F1 between the sets of medical concepts (anatomical terms, conditions) extracted from the generated and reference reports by a negation-aware term extractor.
+    \item \textbf{RaTEScore} \cite{zhao2024ratescore}: an entity-aware semantic similarity for radiology text, computed over typed medical-entity embeddings; robust to synonyms and sensitive to negation.
+    \item \textbf{RadGraph-XL F1} \cite{delbrouck2024radgraphxl}: agreement between the clinical entities and relations extracted from the generated and reference reports by the RadGraph-XL information-extraction model, reported at the simple, partial and complete reward levels. RadGraph-XL is trained on chest X-ray, CT and MR reports and so applies to both corpora. Tables report the partial level; the three levels are strongly correlated in our data.
+\end{itemize}
+
+\subsubsection{Hallucination and Omission}
+
+On the RadGraph-XL entity sets, the \emph{hallucination rate} is one minus entity precision (entities the generated report asserts that the reference does not) and the \emph{omission rate} is one minus entity recall (entities of the reference the generated report misses). The two are reported together because each can be minimised at the expense of the other: a model that names almost nothing hallucinates little and omits much. We additionally report a vocabulary-level hallucination rate from the negation-aware term extractor. A generated report that is empty is scored by convention: all F1 levels 0, hallucination 0, omission 1 wherever the reference has entities.
+
+\subsubsection{Cost}
+For each pipeline we report the fine-tuning wall time and the mean per-query latency, split into retrieval (query encoding + FAISS search) and generation; retrieval contributes about 0.01~s throughout.
+
+\subsection{Training Results}
+\label{sec:training-results}
+Table~\ref{tab:training} and Figure~\ref{fig:training-curves} summarise stage-1 (alignment) fine-tuning under the identical 3-epoch budget on identical hardware. The three VLM retrievers converge smoothly; CLIP descends normally on ROCOv2 but is flat on MIMIC-CXR (validation loss 3.439 at every epoch), previewing the chance-level retrieval of Section~\ref{sec:retrieval-results}. Absolute loss values are not comparable across architectures (different towers, batch compositions and temperatures); the training signal to read is cost: the CLIP retriever fine-tunes in about 7 minutes per corpus, versus 3.0~hours for MedGemma on the same GH200---a $25\times$ difference that recurs at every re-indexing or domain shift.
+
+\begin{table}[t]
+\caption{Retriever fine-tuning summary (per corpus: MIMIC-CXR / ROCOv2), identical 3-epoch protocol, one NVIDIA GH200 each. Validation losses are not comparable across architectures.}
+\label{tab:training}
+\centering
+\footnotesize
+\setlength{\tabcolsep}{3.6pt}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+\textbf{Retriever} & \textbf{Epochs (best)} & \textbf{Best val loss} & \textbf{Time (min)} \\
+\midrule
+CLIP ViT-B/32   & 3 / 3 (3 / 3) & 3.44 / 2.65 & 6.5 / 7.2 \\
+% clip30 ablation row (30-epoch budget, patience 5) -- fill when run completes:
+% CLIP ViT-B/32 (converged) & ?/? (?/?) & ?.?? / ?.?? & ?? / ?? \\
+BLIP-2          & 3 / 3 (3 / 3) & 1.96 / 0.62 & 36 / 36 \\
+LLaVA-OV (0.5B) & 3 / 3 (3 / 3) & 1.13 / 0.44 & 74 / 76 \\
+MedGemma (4B)   & 3 / 3 (3 / 3) & 0.68 / 0.36 & 180 / 183 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\linewidth]{training_curves.pdf}
+\caption{Stage-1 contrastive fine-tuning curves for the four retrievers on MIMIC-CXR (blue) and ROCOv2 (orange); solid lines with markers are validation loss, dotted lines training loss. All four retrievers (a--d) ran the identical fixed 3-epoch budget; the best-validation checkpoint (epoch 3 in every case) is promoted.}
+\label{fig:training-curves}
+\end{figure*}
+
+\subsection{Retrieval Performance (RQ1, retrieval side)}
+\label{sec:retrieval-results}
+
+Table~\ref{tab:retrieval} reports paired cross-modal self-retrieval on the common test samples. The fine-tuned MedGemma encoder dominates on both corpora and in both directions (i2t Recall@1 of 0.146 on MIMIC-CXR and 0.127 on ROCOv2---364$\times$ and 317$\times$ chance). BLIP-2 and LLaVA-OneVision are strong on ROCOv2 but much weaker on MIMIC-CXR, whose reports are long and conventionalised, so many near-duplicate ``normal'' reports compete for the same image. Fine-tuned CLIP is weakest throughout: ViT-B/32 with a 512-d projection has far less capacity than the billion-parameter towers. On MIMIC-CXR its Recall@1 (0.0004) does not depart from chance within the 3-epoch budget (median rank 1{,}254 of 2{,}500); on ROCOv2 it reaches 0.0032 (8$\times$ chance), and its median rank of 284 shows a real but shallow alignment that top-1 recall understates. Table~\ref{tab:ftgain} isolates what fine-tuning bought. Before stage-1 training---the published backbone with the untrained projection head the training starts from---every encoder retrieves at chance (R@1 0.0000--0.0012 vs.\ chance 0.0004) on both corpora and in both directions. Fine-tuning creates the cross-modal alignment rather than merely sharpening it, and the size of the created alignment scales with encoder capacity: from no detectable R@1 gain for CLIP on MIMIC-CXR in this budget, through 3--4$\times$ (BLIP-2 on MIMIC-CXR, CLIP on ROCOv2), to over $300\times$ for MedGemma. Exact self-retrieval among 2{,}500 highly similar clinical cases is a deliberately hard criterion---retrieved neighbours can be clinically appropriate without being the one paired report---but as a \emph{relative} measure under an identical protocol it orders the encoders unambiguously.
+
+\begin{table}[t]
+\caption{Paired cross-modal self-retrieval on the common 2{,}500-case test samples. Chance R@1 = 0.0004.}
+\label{tab:retrieval}
+\centering
+\scriptsize
+\setlength{\tabcolsep}{2.4pt}
+\begin{tabular}{@{}llcccccc@{}}
+\toprule
+ & & \multicolumn{3}{c}{\textbf{Image$\to$text}} & \multicolumn{3}{c}{\textbf{Text$\to$image}} \\
+\cmidrule(lr){3-5} \cmidrule(lr){6-8}
+\textbf{Retriever} & \textbf{Corpus} & \textbf{R@1} & \textbf{R@3} & \textbf{R@5} & \textbf{R@1} & \textbf{R@3} & \textbf{R@5} \\
+\midrule
+CLIP     & MIMIC & 0.0004 & 0.0012 & 0.0020 & 0.0004 & 0.0012 & 0.0020 \\
+         & ROCOv2 & 0.0032 & 0.0064 & 0.0112 & 0.0044 & 0.0080 & 0.0116 \\
+% clip30 ablation rows (converged CLIP) -- fill when run completes:
+% CLIP-30  & MIMIC & ? & ? & ? & ? & ? & ? \\
+%          & ROCOv2 & ? & ? & ? & ? & ? & ? \\
+BLIP-2   & MIMIC & 0.0024 & 0.0088 & 0.0164 & 0.0036 & 0.0116 & 0.0164 \\
+         & ROCOv2 & 0.0944 & 0.2080 & 0.2784 & 0.0776 & 0.1932 & 0.2604 \\
+LLaVA-OV & MIMIC & 0.0172 & 0.0456 & 0.0652 & 0.0116 & 0.0424 & 0.0692 \\
+         & ROCOv2 & 0.0708 & 0.1712 & 0.2456 & 0.0688 & 0.1696 & 0.2328 \\
+MedGemma & MIMIC & \textbf{0.1456} & \textbf{0.2776} & \textbf{0.3624} & \textbf{0.1320} & \textbf{0.2716} & \textbf{0.3500} \\
+         & ROCOv2 & \textbf{0.1268} & \textbf{0.2664} & \textbf{0.3584} & \textbf{0.1208} & \textbf{0.2532} & \textbf{0.3596} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[t]
+\caption{What fine-tuning bought: paired i2t Recall@1 before (untrained, randomly initialised projection over the frozen backbone --- the state stage-1 training starts from, seeded) and after stage-1 fine-tuning, on the identical test samples. Chance = 0.0004.}
+\label{tab:ftgain}
+\centering
+\small
+\setlength{\tabcolsep}{3.4pt}
+\begin{tabular}{@{}llccc@{}}
+\toprule
+\textbf{Retriever} & \textbf{Corpus} & \textbf{Base R@1} & \textbf{FT R@1} & \textbf{Gain} \\
+\midrule
+CLIP      & MIMIC  & 0.0012 & 0.0004 & ---\textsuperscript{b} \\
+          & ROCOv2 & 0.0008 & 0.0032 & $4\times$ \\
+BLIP-2    & MIMIC  & 0.0008 & 0.0024 & $3\times$ \\
+          & ROCOv2 & 0.0004 & 0.0944 & $236\times$ \\
+LLaVA-OV  & MIMIC  & 0.0004 & 0.0172 & $43\times$ \\
+          & ROCOv2 & 0.0012 & 0.0708 & $59\times$ \\
+MedGemma  & MIMIC  & 0.0000 & \textbf{0.1456} & $>364\times$ \\
+          & ROCOv2 & 0.0004 & \textbf{0.1268} & $317\times$ \\
+\bottomrule
+\addlinespace[2pt]
+\multicolumn{5}{@{}l}{\footnotesize\textsuperscript{b} Both at chance: no gain in the 3-epoch budget.} \\
+\end{tabular}
+\end{table}
+
+\subsection{Report Generation Quality}
+\label{sec:generation-results}
+
+Table~\ref{tab:main} presents the full grid: six retriever--generator combinations in few-shot mode, and the three zero-shot baselines, on identical test samples.
+
+\begin{table*}[t]
+\caption{Report quality on the common 2{,}500-case test samples ($n{=}2{,}500$ per cell). Zero-shot rows are retriever-independent. RG-XL~F1 is RadGraph-XL at the partial reward level; Halluc.\ and Omis.\ are the RadGraph-XL entity-level hallucination and omission rates (lower is better). Best value per corpus in bold; hallucination and omission are left unbolded because a near-empty report trivially minimises the hallucination rate (see the BLIP-2 zero-shot rows). $^{\emptyset}$Base BLIP-2 produced empty output on all 2{,}500 zero-shot cases of both corpora; empty reports score 0 (omission 1 where the reference has entities) by the convention of Section~\ref{sec:protocol}.}
+\label{tab:main}
+\centering
+\small
+\setlength{\tabcolsep}{3.8pt}
+\begin{tabular}{@{}llccccccccc@{}}
+\toprule
+\textbf{Retriever} & \textbf{Generator} & \textbf{ROUGE-L} & \textbf{METEOR} & \textbf{CIDEr} & \textbf{BERTScore} & \textbf{Clin.\ F1} & \textbf{RaTE} & \textbf{RG-XL F1} & \textbf{Halluc.}$\downarrow$ & \textbf{Omis.}$\downarrow$ \\
+\midrule
+\multicolumn{11}{@{}l}{\emph{MIMIC-CXR, few-shot (top-3 retrieved cases)}} \\
+CLIP      & MedGemma & 0.184 & \textbf{0.285} & 0.039 & 0.846 & 0.331 & 0.544 & 0.181 & 0.744 & 0.792 \\
+BLIP-2    & MedGemma & 0.187 & 0.209 & 0.054 & 0.850 & 0.345 & 0.543 & 0.187 & 0.738 & 0.781 \\
+LLaVA-OV  & MedGemma & 0.195 & 0.214 & 0.062 & 0.850 & 0.343 & 0.549 & 0.190 & 0.730 & 0.783 \\
+MedGemma  & MedGemma & \textbf{0.205} & 0.229 & \textbf{0.073} & 0.852 & \textbf{0.377} & \textbf{0.564} & \textbf{0.206} & 0.708 & 0.761 \\
+BLIP-2    & BLIP-2   & 0.072 & 0.078 & 0.005 & 0.803 & 0.062 & 0.330 & 0.020 & 0.288 & 0.952 \\
+LLaVA-OV  & LLaVA-OV & 0.139 & 0.160 & 0.015 & 0.837 & 0.275 & 0.468 & 0.092 & 0.871 & 0.873 \\
+\multicolumn{11}{@{}l}{\emph{MIMIC-CXR, zero-shot (no retrieval)}} \\
+---       & MedGemma & 0.188 & 0.203 & 0.070 & \textbf{0.864} & 0.351 & 0.558 & 0.195 & 0.724 & 0.778 \\
+---       & LLaVA-OV & 0.144 & 0.174 & 0.010 & 0.839 & 0.276 & 0.458 & 0.090 & 0.883 & 0.876 \\
+---       & BLIP-2$^{\emptyset}$ & 0.000 & 0.000 & 0.000 & --- & 0.012 & 0.000 & 0.000 & 0.000 & 1.000 \\
+\midrule
+\multicolumn{11}{@{}l}{\emph{ROCOv2, few-shot (top-3 retrieved cases)}} \\
+CLIP      & MedGemma & 0.128 & \textbf{0.182} & 0.078 & 0.848 & 0.205 & 0.373 & 0.051 & 0.936 & 0.787 \\
+BLIP-2    & MedGemma & 0.130 & 0.131 & 0.082 & 0.848 & 0.210 & 0.378 & 0.054 & 0.931 & 0.781 \\
+LLaVA-OV  & MedGemma & 0.130 & 0.134 & 0.071 & 0.848 & 0.212 & 0.375 & 0.053 & 0.935 & 0.780 \\
+MedGemma  & MedGemma & \textbf{0.141} & 0.140 & \textbf{0.101} & \textbf{0.851} & \textbf{0.224} & \textbf{0.382} & \textbf{0.057} & 0.924 & 0.777 \\
+BLIP-2    & BLIP-2   & 0.056 & 0.049 & 0.006 & 0.814 & 0.091 & 0.391 & 0.002 & 0.134 & 0.872 \\
+LLaVA-OV  & LLaVA-OV & 0.127 & 0.138 & 0.029 & 0.840 & 0.195 & 0.339 & 0.017 & 0.754 & 0.846 \\
+\multicolumn{11}{@{}l}{\emph{ROCOv2, zero-shot (no retrieval)}} \\
+---       & MedGemma & 0.119 & 0.139 & 0.039 & 0.845 & 0.181 & 0.374 & 0.049 & 0.950 & 0.768 \\
+---       & LLaVA-OV & 0.093 & 0.142 & 0.002 & 0.831 & 0.181 & 0.359 & 0.023 & 0.977 & 0.808 \\
+---       & BLIP-2$^{\emptyset}$ & 0.000 & 0.000 & 0.000 & --- & 0.087 & 0.000 & 0.000 & 0.000 & 0.876 \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\textbf{Generator choice dominates; retriever choice refines.} With the MedGemma generator fixed, the four retrievers span ROUGE-L 0.187--0.205 on MIMIC-CXR and 0.127--0.141 on ROCOv2---a 10--11\% relative range---while swapping the generator from MedGemma to base BLIP-2 at a fixed retriever drops ROUGE-L by 61\% (0.187 $\to$ 0.072). The quality ordering of the retrievers, where it separates, follows Table~\ref{tab:retrieval}: the MedGemma retriever is best on every metric on both corpora except METEOR, whose recall weighting favours the longer reports the CLIP arm elicits---a length artefact rather than a quality signal, as every clinical metric ranks that arm last.
+
+\textbf{Self-generator pipelines quantify the generator's share.} The two pipelines that reuse their retriever's own backbone as generator isolate the generator's contribution at matched retrieval: with the identical BLIP-2 retrieval, swapping the generator from base BLIP-2 to base MedGemma raises ROUGE-L from 0.072 to 0.187 on MIMIC-CXR and RadGraph-XL F1 from 0.020 to 0.187; for LLaVA-OneVision the same swap raises RadGraph-XL F1 from 0.092 to 0.190. The generator accounts for most of the attainable quality; the retriever then decides the rest.
+
+\textbf{Few-shot vs.\ zero-shot (RQ2).} Figure~\ref{fig:fewshot-zeroshot} and Table~\ref{tab:main} give the comparison at matched test sets. With the strongest retriever, few-shot beats zero-shot on ROUGE-L (+9\% MIMIC-CXR, +18\% ROCOv2), CIDEr (+5\%, +160\%), Clinical F1 (+7\%, +24\%), RaTEScore (+1\%, +2\%) and RadGraph-XL F1 (+6\%, +16\%), and lowers both the hallucination rate (0.708 vs.\ 0.724; 0.924 vs.\ 0.950) and the omission rate on MIMIC-CXR (0.761 vs.\ 0.778). With \emph{weak} retrievers the picture reverses in part: on MIMIC-CXR, CLIP-, BLIP-2- and LLaVA-retrieved cases give RadGraph-XL F1 of 0.181--0.190, \emph{below} the 0.195 zero-shot baseline. Retrieved cases help only when retrieval clears a quality bar; below it they act as a distractor. BERTScore is the one metric that consistently prefers zero-shot (0.864 vs.\ 0.848--0.852), rewarding MedGemma's fluent generic phrasing regardless of clinical content---a caution against semantic-similarity metrics as primary evidence in this domain.
+
+\textbf{Retrieval grounding is existential for a non-instruction-tuned generator.} Base BLIP-2 produced \emph{empty} output on all 2{,}500 zero-shot cases of both corpora (given instructions but no examples, its OPT-2.7B head emits end-of-sequence at once), yet with three retrieved cases in context it produces usable reports (ROUGE-L 0.072/0.056). For BLIP-2, retrieval augmentation is not a quality increment but the difference between output and none. LLaVA-OneVision, which is instruction-tuned, degrades more gracefully (few-shot 0.139 vs.\ zero-shot 0.144 on MIMIC-CXR, 0.127 vs.\ 0.093 on ROCOv2).
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\linewidth]{fewshot_vs_zeroshot.pdf}
+\caption{Few-shot ROUGE-L by retriever, MedGemma generator, on (a) MIMIC-CXR and (b) ROCOv2; the dashed line is the retrieval-free zero-shot baseline of the same generator on the same test cases. Only strong retrieval clearly beats the baseline on MIMIC-CXR; on ROCOv2 all retrievers help, the fine-tuned MedGemma encoder most.}
+\label{fig:fewshot-zeroshot}
+\end{figure*}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{retrieval_vs_generation.pdf}
+\caption{Retrieval-strength ablation at a fixed MedGemma generator: few-shot RadGraph-XL F1 against the retriever's i2t Recall@1 (circles MIMIC-CXR, squares ROCOv2; dashed lines are the zero-shot baselines). The three weak retrievers cluster at or below the baseline on MIMIC-CXR; only strong retrieval lifts clinical F1 above it. CLIP's chance-level MIMIC-CXR Recall@1 (0.0004) makes its arm an effective lower bound equivalent to random case selection.}
+\label{fig:retrieval-vs-generation}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{halluc_omission.pdf}
+\caption{RadGraph-XL entity-level hallucination vs.\ omission for the MedGemma generator (grey: weak retrievers few-shot; dark grey: zero-shot; blue: MedGemma retriever few-shot). Strong retrieval improves both error types at once on MIMIC-CXR; neither axis is traded for the other.}
+\label{fig:halluc-omission}
+\end{figure}
+
+\textbf{RadGraph-XL reward levels.} Table~\ref{tab:rglevels} reports all three RadGraph-XL reward levels for the MedGemma-generator cells. The levels move together (simple $>$ partial $>$ complete, as each adds matching constraints), and the ordering of configurations is identical at every level, so the partial level in Table~\ref{tab:main} is representative.
+
+\begin{table}[t]
+\caption{RadGraph-XL F1 at the simple / partial / complete reward levels, MedGemma generator ($n{=}2{,}500$ per cell).}
+\label{tab:rglevels}
+\centering
+\small
+\setlength{\tabcolsep}{4.0pt}
+\begin{tabular}{@{}llccc@{}}
+\toprule
+\textbf{Retriever} & \textbf{Corpus} & \textbf{Simple} & \textbf{Partial} & \textbf{Complete} \\
+\midrule
+CLIP      & MIMIC  & 0.201 & 0.181 & 0.125 \\
+BLIP-2    & MIMIC  & 0.208 & 0.187 & 0.126 \\
+LLaVA-OV  & MIMIC  & 0.211 & 0.190 & 0.132 \\
+MedGemma  & MIMIC  & \textbf{0.230} & \textbf{0.206} & \textbf{0.146} \\
+--- (zero-shot) & MIMIC & 0.216 & 0.195 & 0.134 \\
+\addlinespace
+CLIP      & ROCOv2 & 0.062 & 0.051 & 0.033 \\
+BLIP-2    & ROCOv2 & 0.067 & 0.054 & 0.035 \\
+LLaVA-OV  & ROCOv2 & 0.066 & 0.053 & 0.034 \\
+MedGemma  & ROCOv2 & \textbf{0.070} & \textbf{0.057} & \textbf{0.038} \\
+--- (zero-shot) & ROCOv2 & 0.059 & 0.049 & 0.031 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Inference Cost}
+\label{sec:timing}
+
+Table~\ref{tab:timing} reports mean per-query time on the evaluation hardware. The retrieval stage is measured at 0.010~s for query encoding plus 0.001~s for the exact FAISS search over 21{,}443 vectors---under 0.3\% of the pipeline, for every retriever; latency is set by the generator and by prompt length (three case images and captions in few-shot mode; MIMIC-CXR reports are longer than ROCOv2 captions). BLIP-2's 0.1~s zero-shot time reflects its empty output. On the deployment server (P100, NF4 weights), the CLIP+MedGemma pipeline averages ${\sim}14$~s per few-shot query.
+
+\begin{table}[t]
+\caption{Mean seconds per query (MIMIC-CXR / ROCOv2), batch evaluation, one GH200 (bf16) throughout. Query encoding plus FAISS search contributes 0.011~s regardless of retriever; the rest is generation.}
+\label{tab:timing}
+\centering
+\small
+\begin{tabular}{@{}llcc@{}}
+\toprule
+\textbf{Retriever} & \textbf{Generator} & \textbf{Few-shot} & \textbf{Zero-shot} \\
+\midrule
+CLIP     & MedGemma & 5.1 / 1.9 & --- \\
+BLIP-2   & MedGemma & 4.3 / 1.8 & --- \\
+LLaVA-OV & MedGemma & 4.6 / 2.1 & --- \\
+MedGemma & MedGemma & 4.5 / 2.2 & 2.8 / 2.6 \\
+BLIP-2   & BLIP-2   & 2.2 / 1.0 & 0.1 / 0.1$^{\emptyset}$ \\
+LLaVA-OV & LLaVA-OV & 3.1 / 1.5 & 3.2 / 2.9 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% ================================================================
+% 4. Discussion
+% ================================================================
+\section{Discussion and Lessons Learned}
+\label{sec:discussion}
+
+\paragraph{Answering RQ1.} Fine-tuning is what creates retrieval in this architecture---and encoder capacity decides how much of it three epochs can create. Every encoder starts at chance-level paired recall; the same budget leaves CLIP at chance on MIMIC-CXR, lifts it $4\times$ on ROCOv2, and lifts MedGemma more than $300\times$ on both (Table~\ref{tab:ftgain}): the 4B encoder retrieves its paired report at Recall@1 two orders of magnitude above fine-tuned CLIP ViT-B/32 under the identical protocol. But the difference that survives into generation is modest---about 10\% ROUGE-L and 12--14\% RadGraph-XL F1 between the best and worst retriever at a fixed generator---because a strong medical generator supplies most of the report's structure and phrasing itself. The practical reading: invest in the retriever when clinical F1 at the margin matters and when retrieval must also serve as evidence; otherwise the generator dominates.
+
+\paragraph{Answering RQ2.} Retrieval-augmented few-shot generation improves factual quality over zero-shot---RadGraph-XL F1 +6\% (MIMIC-CXR) and +16\% (ROCOv2), Clinical F1 +7\%/+24\%, with hallucination and omission both reduced on MIMIC-CXR---but only \emph{when retrieval is strong}. The grid doubles as an ablation (Figure~\ref{fig:retrieval-vs-generation}): from no retrieval, through CLIP's near-chance retrieval, to MedGemma's strong retrieval, clinical F1 is flat or slightly negative until retrieval quality clears the zero-shot bar, then rises. Case grounding is a conditional benefit, not a free one.
+
+\paragraph{The empty zero-shot failure of BLIP-2.} The starkest result is categorical, not incremental: a non-instruction-tuned generator (BLIP-2's OPT head) emits nothing at all under zero-shot instructions, on 5{,}000 of 5{,}000 cases, and becomes usable the moment retrieved cases provide an output pattern to imitate. In-context examples substitute for instruction tuning. For system builders this inverts the usual framing: retrieval grounding is not only an accuracy or provenance feature; for a whole class of backbone models it is what makes generation work at all.
+
+\paragraph{Metric divergence.} BERTScore prefers the zero-shot MedGemma outputs (0.864) over every few-shot configuration while every clinical metric prefers few-shot with strong retrieval; and BLIP-2's few-shot hallucination rate (0.288 on MIMIC-CXR) is the ``best'' of the grid only because its terse outputs assert few entities while omitting 95\% of those in the reference. Neither semantic similarity nor any single error rate is safe to optimise alone; the hallucination--omission pair with an entity-F1 anchor (Figure~\ref{fig:halluc-omission}) gives a fuller picture.
+
+\paragraph{Operational lessons.} Three engineering practices made the 20-cell study reproducible under deadline pressure and carry over to clinical deployments. Per-job run directories with resumable generation journals meant that walltime cuts and crashes never cost completed work, and that no result could be silently overwritten. Scoring conventions had to be defined before the scorers ran: entity-level metrics crash or silently drop rows on empty generations (Section~\ref{sec:metrics}), and the convention chosen decides what a degenerate system appears to score. And serving choices interact with model internals in non-obvious ways---Gemma~3's float16 overflow, which produces empty output, was caught only because the deployment validates generation end to end rather than trusting precision defaults.
+
+\paragraph{Why CLIP + MedGemma for the deployed system.} The case for the deployed configuration is operational, and the matched protocol makes its price explicit. (1) \emph{Serving footprint:} a ${\sim}150$M-parameter encoder adds negligible memory next to the NF4-quantised generator, letting the whole pipeline (retriever, FAISS index, MedGemma) share a single 16~GB P100; using MedGemma as the retriever would put a second 4B forward pass on the same card. (2) \emph{Adaptation cost:} the retriever fine-tunes in about 7 minutes per corpus and re-indexes the 21{,}443-case gallery in about a minute, versus 3~hours of fine-tuning for the 4B encoder---and this cost recurs whenever the gallery or domain shifts. (3) \emph{Operational simplicity:} one frozen generator and a deterministic exact-search index make reports reproducible and their provenance auditable. Query latency, notably, is \emph{not} part of the case: retrieval costs 0.011~s for every encoder, and generation dominates identically in all cells. The measured price is the gap to the MedGemma-retriever cell ($\sim$0.02 ROUGE-L, $\sim$0.02 RadGraph-XL F1 on MIMIC-CXR), and on MIMIC-CXR the 3-epoch CLIP retriever's chance-level recall means the retrieved panel approximates random case selection---the evidence-display mechanism works, but its neighbours carry little query-specific signal there. A deployment with the training budget and VRAM headroom should take the stronger retriever, since the grid shows the gains concentrate exactly in the clinical metrics.
+
+% ================================================================
+% 5. Threats to Validity
+% ================================================================
+\section{Threats to Validity}
+\label{sec:threats}
+
+\paragraph{Construct validity of self-retrieval.} Paired self-retrieval among 2{,}500 cases is a hard, exact criterion; a retriever can return clinically appropriate neighbours while scoring near zero on it, which the near-identical generation quality across weak retrievers suggests is happening. It orders encoders fairly but understates their absolute usefulness.
+
+\paragraph{Base-encoder construction.} The before/after comparison of Table~\ref{tab:ftgain} evaluates the base state through the same architecture (frozen backbone, untrained seeded projection). Random projections approximately preserve the backbone's similarity geometry, but for CLIP---the one backbone with a natively aligned image--text space---this understates the off-the-shelf model slightly relative to its own 512-d space, and biomedical CLIP variants \cite{zhang2023biomedclip} were not evaluated; both are future work.
+
+\paragraph{Sampling and corpus construction.} Evaluation uses one seeded 2{,}500-case sample per corpus; ROCOv2 provides no modality labels in our processed split, so its sample is uniform rather than modality-stratified. MIMIC-CXR findings skew normal, limiting generalisation to pathology-rich cohorts.
+
+\paragraph{Precision regimes.} The evaluation ran in bf16 on GH200 hardware while the deployed system uses 4-bit NF4 weights on a P100; quantisation can shift generation quality slightly, so deployed quality may differ from Table~\ref{tab:main} at the margin.
+
+\paragraph{Generator scope.} The grid fixes MedGemma~4B-IT as the strong generator; conclusions about how much retrieval quality matters could shift with a substantially larger or differently tuned generator, which may extract more (or less) value from retrieved cases.
+
+\paragraph{Hallucination metric scope.} RadGraph-XL entity matching counts clinically appropriate statements absent from terse references as hallucinations (e.g., explicit pertinent negatives), inflating absolute rates for verbose generators; comparisons across systems under the same references remain valid.
+
+% ================================================================
+% 6. Related Work
+% ================================================================
+\section{Related Work}
+\label{sec:related}
+
+\subsection{Vision--Language Model Architectures}
+Four architectural families dominate contemporary VLMs. \emph{Dual encoders} keep independent vision and text towers aligned contrastively in a shared space: CLIP \cite{radford2021learning} trained a ViT \cite{dosovitskiy2020vit} image encoder and a Transformer text encoder on 400M web pairs with an InfoNCE loss \cite{oord2018infonce}; ALIGN \cite{jia2021align} scaled to 1.8B noisy pairs over an EfficientNet backbone \cite{tan2019efficientnet} with a BERT encoder \cite{devlin2019bert}; SigLIP \cite{zhai2023siglip} replaced softmax with a sigmoid loss for scalability. Their strength is retrieval: embeddings are precomputable and indexable, enabling sub-linear search---but the shallow dot-product interaction cannot generate text.
+
+\emph{Encoder--decoders} add a text module that both encodes and decodes: BLIP \cite{li2022blip} trained a mixture-of-encoder-decoder with contrastive, matching and language-modelling objectives; BLIP-2 \cite{li2023blip2} bridges a frozen vision encoder and a frozen LLM with a lightweight querying transformer; PaLI \cite{chen2023pali} and PaLI-Gemma \cite{beyer2024paligemma} scaled the design multilingually; Flamingo \cite{alayrac2022flamingo} interleaves frozen vision features into a frozen LLM through gated cross-attention, with strong few-shot behaviour.
+
+\emph{Decoder-only} designs project visual features into a causal LLM's token space and are the prevailing paradigm: LLaVA \cite{liu2023llava} connected a CLIP encoder to Vicuna \cite{chiang2023vicuna} through a learned projection, refined in LLaVA-1.5 \cite{liu2023improved}; the Qwen-VL family \cite{bai2023qwenvl, wang2024qwen2vl}, InternVL \cite{chen2024internvl} and Phi-3-Vision \cite{abdin2024phi3} vary the connector and scale, and GPT-4V \cite{openai2023gpt4v} and Gemini \cite{team2023gemini} represent the proprietary state of the art. In the medical domain, LLaVA-Med \cite{li2024llavamed} adapts LLaVA with biomedical figure--caption tuning, and MedGemma \cite{medgemma2025} adapts Gemma \cite{team2024gemma} with medical-domain pre-training over clinical and biomedical corpora.
+
+Earlier \emph{fusion encoders} process both modalities jointly in one Transformer---single-stream UNITER \cite{chen2020uniter} and VisualBERT \cite{li2019visualbert}, dual-stream ViLBERT \cite{lu2019vilbert} and LXMERT \cite{tan2019lxmert}, hybrid BridgeTower \cite{xu2023bridgetower}---but cannot generate, require both modalities at inference, and preclude precomputed retrieval, so they have largely been superseded.
+
+Our system exploits the complementarity of the first and third families: a dual encoder where only embedding geometry matters (evidence retrieval), a decoder-only medical VLM where language quality matters (generation).
+
+\subsection{Contrastive VLMs for Medical Imaging}
+The domain gap between natural images and radiographs limits off-the-shelf CLIP in clinical retrieval. BiomedCLIP \cite{zhang2023biomedclip} pre-trains on 15M biomedical figure--caption pairs from PubMed Central; PubMedCLIP \cite{eslami2023pubmedclip} fine-tunes on PMC figures; MedCLIP \cite{wang2022medclip} introduces decoupled contrastive learning to handle false-negative pairs in medical datasets. These works establish that domain adaptation is necessary but focus on representation quality rather than end-to-end retrieval-augmented generation; our study measures how much retriever adaptation matters once a strong medical generator is fixed.
+
+\subsection{Medical Image Retrieval}
+Content-based medical image retrieval has progressed from hand-crafted features to deep metric learning---triplet \cite{schroff2015facenet}, proxy-based \cite{kim2020proxy} and angular-margin losses \cite{deng2019arcface}---and to CLIP-style embeddings over approximate nearest-neighbour indexes such as FAISS \cite{johnson2019billion}. Query expansion \cite{chum2007total} and re-ranking \cite{zhong2017re} further improve precision by exploiting neighbourhood structure; our deployed path deliberately omits them for determinism and keeps them as experimental options.
+
+\subsection{Retrieval-Augmented Generation}
+RAG conditions a generator on documents retrieved from an external corpus, coupling a parametric model with non-parametric memory \cite{lewis2020rag}. Beyond accuracy, the retrieved context serves attribution: the evidence shown to the user is the evidence the model conditioned on. Our system applies this pattern multimodally---retrieved image--caption cases ground a vision--language generator---and makes the provenance view a first-class interface element, which the entity-level evaluation shows is warranted: grounding helps precisely when the retrieved evidence is good.
+
+\subsection{Radiology Report Generation}
+Approaches span retrieval-based composition from similar cases \cite{li2018hybrid}, encoder--decoder generation \cite{chen2020generating, li2023dynamic}, and retrieval-augmented generation that conditions a generator on retrieved evidence. Medical VLMs such as MedGemma \cite{medgemma2025}, LLaVA-Med \cite{li2024llavamed} and RadFM \cite{wu2023radfm} enable few- and zero-shot generation with improved clinical accuracy. Controlled comparisons of retriever strength under a fixed generator on identical test sets---the design here---remain scarce.
+
+\subsection{Evaluating Generated Reports}
+Lexical metrics inherited from machine translation and captioning---BLEU \cite{papineni2002bleu}, ROUGE \cite{lin2004rouge}, METEOR \cite{banerjee2005meteor}, CIDEr \cite{vedantam2015cider}---reward surface overlap, and embedding metrics such as BERTScore \cite{zhang2019bertscore} reward semantic similarity, but neither guarantees clinical correctness. Factual evaluation therefore increasingly relies on information extraction: RadGraph-XL \cite{delbrouck2024radgraphxl} extracts typed clinical entities and relations, supporting entity-level F1 and the hallucination and omission rates used here, and RaTEScore \cite{zhao2024ratescore} scores entity-aware similarity robust to synonymy and negation. Our results (Section~\ref{sec:discussion}) illustrate why the distinction matters: BERTScore and the clinical metrics disagree about the value of retrieval grounding.
+
+\subsection{Governance and Traceability in Medical AI}
+Clinical deployment imposes traceability, auditability and regulatory alignment beyond accuracy \cite{mitchell2019model}; governance-aware experimentation platforms support traceable evaluation at the infrastructure level \cite{waseem2026sandbox}. The EU AI Act classifies medical AI as high-risk, requiring logging and human oversight. Our system embeds audit trails and retrieval provenance into both the experiment workflow and the public application.
+
+% ================================================================
+% 7. Conclusion
+% ================================================================
+\section{Conclusion}
+\label{sec:conclusion}
+
+This paper presented a deployed system for retrieval-augmented radiology report generation---fine-tuned CLIP retrieval over a FAISS index feeding few-shot MedGemma generation, with every report shown next to its evidence---and a controlled comparison of four fine-tuned retrieval encoders paired with frozen base generators on identical seeded test samples of MIMIC-CXR and ROCOv2.
+
+Three findings carry the practical weight. First, retrieval quality scales strongly with encoder capacity (MedGemma's paired Recall@1 is two orders of magnitude above CLIP's), but the downstream effect on reports is an order of magnitude smaller (10\% ROUGE-L, 12--14\% RadGraph-XL F1), because a strong medical generator supplies most of the report itself. Second, retrieval grounding is conditionally valuable for an instruction-tuned generator---it must beat a zero-shot bar that weak retrieval does not clear---but existentially valuable for a non-instruction-tuned one: base BLIP-2 generates nothing zero-shot and usable reports few-shot. Third, single metrics mislead: BERTScore prefers the clinically weaker zero-shot outputs, and a low hallucination rate can simply mean near-empty reports; entity-level F1 with paired hallucination and omission rates gives the honest picture.
+
+The deployed CLIP+MedGemma configuration operationalises these findings: it concedes about 10\% of attainable report quality for a retriever that trains in minutes, serves in milliseconds, and fits with its generator on one 16~GB GPU, while the provenance view puts the retrieved evidence in front of the clinician. Future work will extend the before/after comparison to biomedical CLIP variants under this protocol, add a random-case control arm, and extend evaluation to pathology-richer, multi-institutional cohorts.
+
+% ================================================================
+% Availability
+% ================================================================
+\section{Availability}
+\label{sec:availability}
+The Report Generator is publicly accessible at \url{https://itc-nlp-medvx.rd.tuni.fi/report/}. The source code for training, indexing, evaluation and the web application is available at \textbf{[repository URL]}. The fine-tuned encoder and the ROCO/ROCOv2 gallery index can be rebuilt from the public datasets with the provided scripts; MIMIC-CXR must be obtained separately under its own data use agreement, and no MIMIC-CXR text or images are redistributed.
+
+\begin{acks}
+\end{acks}
+
+% ================================================================
+% References
+% ================================================================
+\bibliographystyle{ACM-Reference-Format}
+
+\begin{thebibliography}{40}
+
+\bibitem{radford2021learning}
+Alec Radford, Jong~Wook Kim, Chris Hallacy, Aditya Ramesh, Gabriel Goh, Sandhini Agarwal, Girish Sastry, Amanda Askell, Pamela Mishkin, Jack Clark, Gretchen Krueger, and Ilya Sutskever. 2021.
+\newblock Learning Transferable Visual Models from Natural Language Supervision.
+\newblock In \emph{Proceedings of ICML}. PMLR, 8748--8763.
+
+\bibitem{zhang2023biomedclip}
+Sheng Zhang, Yanbo Xu, Naoto Usuyama, et~al. 2023.
+\newblock BiomedCLIP: A Multimodal Biomedical Foundation Model Pretrained from Fifteen Million Scientific Image-Text Pairs.
+\newblock \emph{arXiv:2303.00915}.
+
+\bibitem{eslami2023pubmedclip}
+Sedigheh Eslami, Gerard de~Melo, and Christoph Meinel. 2023.
+\newblock PubMedCLIP: How Much Does CLIP Benefit Visual Question Answering in the Medical Domain?
+\newblock In \emph{Findings of EACL}. 1151--1163.
+
+\bibitem{wang2022medclip}
+Zifeng Wang, Zhenbang Wu, Dinesh Agarwal, and Jimeng Sun. 2022.
+\newblock MedCLIP: Contrastive Learning from Unpaired Medical Images and Text.
+\newblock In \emph{Proceedings of EMNLP}. 3876--3887.
+
+\bibitem{medgemma2025}
+Google DeepMind. 2025.
+\newblock MedGemma: Medical Foundation Models.
+\newblock \url{https://huggingface.co/google/medgemma-4b-it}.
+
+\bibitem{li2024llavamed}
+Chunyuan Li, Cliff Wong, Sheng Zhang, Naoto Usuyama, Haotian Liu, Jianwei Yang, Tristan Naumann, Hoifung Poon, and Jianfeng Gao. 2023.
+\newblock LLaVA-Med: Training a Large Language-and-Vision Assistant for Biomedicine in One Day.
+\newblock In \emph{NeurIPS}.
+
+\bibitem{wu2023radfm}
+Chaoyi Wu, Xiaoman Zhang, Ya~Zhang, Yanfeng Wang, and Weidi Xie. 2023.
+\newblock Towards Generalist Foundation Model for Radiology by Leveraging Web-scale 2D\&3D Medical Data.
+\newblock \emph{arXiv:2308.02463}.
+
+\bibitem{chen2020generating}
+Zhihong Chen, Yan Song, Tsung-Hui Chang, and Xiang Wan. 2020.
+\newblock Generating Radiology Reports via Memory-driven Transformer.
+\newblock In \emph{Proceedings of EMNLP}. 1439--1449.
+
+\bibitem{li2023dynamic}
+Jun Li, Shibo Li, Ying Hu, and Huiren Tao. 2023.
+\newblock A Self-guided Framework for Radiology Report Generation.
+\newblock In \emph{MICCAI}. Springer, 269--279.
+
+\bibitem{li2018hybrid}
+Yuan Li, Xiaodan Liang, Zhiting Hu, and Eric~P. Xing. 2018.
+\newblock Hybrid Retrieval-Generation Reinforced Agent for Medical Image Report Generation.
+\newblock In \emph{NeurIPS}. 1530--1540.
+
+\bibitem{johnson2019billion}
+Jeff Johnson, Matthijs Douze, and Herv\'{e} J\'{e}gou. 2019.
+\newblock Billion-Scale Similarity Search with GPUs.
+\newblock \emph{IEEE Transactions on Big Data} 7, 3 (2019), 535--547.
+
+\bibitem{schroff2015facenet}
+Florian Schroff, Dmitry Kalenichenko, and James Philbin. 2015.
+\newblock FaceNet: A Unified Embedding for Face Recognition and Clustering.
+\newblock In \emph{CVPR}. 815--823.
+
+\bibitem{deng2019arcface}
+Jiankang Deng, Jia Guo, Niannan Xue, and Stefanos Zafeiriou. 2019.
+\newblock ArcFace: Additive Angular Margin Loss for Deep Face Recognition.
+\newblock In \emph{CVPR}. 4690--4699.
+
+\bibitem{chum2007total}
+Ondrej Chum, James Philbin, Josef Sivic, Michael Isard, and Andrew Zisserman. 2007.
+\newblock Total Recall: Automatic Query Expansion with a Generative Feature Model for Object Retrieval.
+\newblock In \emph{ICCV}. IEEE, 1--8.
+
+\bibitem{zhong2017re}
+Zhun Zhong, Liang Zheng, Donglin Cao, and Shaozi Li. 2017.
+\newblock Re-ranking Person Re-identification with $k$-Reciprocal Encoding.
+\newblock In \emph{CVPR}. 1318--1327.
+
+\bibitem{pelka2018roco}
+Obioma Pelka, Sven Koitka, Johannes R\"{u}ckert, Felix Nensa, and Christoph~M. Friedrich. 2018.
+\newblock Radiology Objects in COntext (ROCO): A Multimodal Image Dataset.
+\newblock In \emph{MICCAI Workshop on Large-Scale Annotation of Biomedical Data and Expert Label Synthesis}. Springer, 180--189.
+
+\bibitem{rueckert2024rocov2}
+Johannes R{\"u}ckert, Louise Bloch, Raphael Br{\"u}ngel, et~al. 2024.
+\newblock ROCOv2: Radiology Objects in COntext Version 2, an Updated Multimodal Image Dataset.
+\newblock \emph{Scientific Data} 11 (2024), 688.
+
+\bibitem{mitchell2019model}
+Margaret Mitchell, Simone Wu, Andrew Zaldivar, et~al. 2019.
+\newblock Model Cards for Model Reporting.
+\newblock In \emph{FAT*}. ACM, 220--229.
+
+\bibitem{lin2004rouge}
+Chin-Yew Lin. 2004.
+\newblock ROUGE: A Package for Automatic Evaluation of Summaries.
+\newblock In \emph{Text Summarization Branches Out}. ACL, 74--81.
+
+\bibitem{zhang2019bertscore}
+Tianyi Zhang, Varsha Kishore, Felix Wu, Kilian~Q. Weinberger, and Yoav Artzi. 2019.
+\newblock BERTScore: Evaluating Text Generation with BERT.
+\newblock In \emph{ICLR}.
+
+\bibitem{banerjee2005meteor}
+Satanjeev Banerjee and Alon Lavie. 2005.
+\newblock METEOR: An Automatic Metric for MT Evaluation with Improved Correlation with Human Judgments.
+\newblock In \emph{ACL Workshop on Evaluation Measures for MT and Summarization}. 65--72.
+
+\bibitem{vedantam2015cider}
+Ramakrishna Vedantam, C.~Lawrence Zitnick, and Devi Parikh. 2015.
+\newblock CIDEr: Consensus-Based Image Description Evaluation.
+\newblock In \emph{CVPR}. 4566--4575.
+
+\bibitem{waseem2026sandbox}
+Muhammad Waseem, Md~Aidul Islam, Md~Nasir~Uddin Shuvo, et~al. 2026.
+\newblock Engineering a Governance-Aware AI Sandbox: Design, Implementation, and Lessons Learned.
+\newblock In \emph{EASE 2026}. ACM.
+
+\bibitem{johnson2019mimic}
+Alistair Johnson, Tom Pollard, Seth Berkowitz, et~al. 2019.
+\newblock MIMIC-CXR, a de-identified publicly available database of chest radiographs with free-text reports.
+\newblock \emph{Scientific Data} 6 (2019), 317.
+
+\bibitem{oord2018infonce}
+Aaron van~den Oord, Yazhe Li, and Oriol Vinyals. 2018.
+\newblock Representation Learning with Contrastive Predictive Coding.
+\newblock \emph{arXiv:1807.03748}.
+
+\bibitem{zhai2023siglip}
+Xiaohua Zhai, Basil Mustafa, Alexander Kolesnikov, and Lucas Beyer. 2023.
+\newblock Sigmoid Loss for Language Image Pre-Training.
+\newblock In \emph{ICCV}. IEEE, 11975--11986.
+
+\bibitem{li2023blip2}
+Junnan Li, Dongxu Li, Silvio Savarese, and Steven Hoi. 2023.
+\newblock BLIP-2: Bootstrapping Language-Image Pre-training with Frozen Image Encoders and Large Language Models.
+\newblock In \emph{ICML}. PMLR, 19730--19742.
+
+\bibitem{liu2023llava}
+Haotian Liu, Chunyuan Li, Qingyang Wu, and Yong~Jae Lee. 2023.
+\newblock Visual Instruction Tuning.
+\newblock In \emph{NeurIPS}.
+
+\bibitem{team2024gemma}
+Gemma Team. 2024.
+\newblock Gemma: Open Models Based on Gemini Research and Technology.
+\newblock \emph{arXiv:2403.08295}.
+
+\bibitem{chen2020uniter}
+Yen-Chun Chen, Linjie Li, Licheng Yu, et~al. 2020.
+\newblock UNITER: UNiversal Image-TExt Representation Learning.
+\newblock In \emph{ECCV}. Springer, 104--120.
+
+\bibitem{li2024llavaonevision}
+Bo Li, Yuanhan Zhang, Dong Guo, et~al. 2024.
+\newblock LLaVA-OneVision: Easy Visual Task Transfer.
+\newblock \emph{arXiv:2408.03326}.
+
+\bibitem{delbrouck2024radgraphxl}
+Jean-Benoit Delbrouck, Pierre Chambon, Zhihong Chen, et~al. 2024.
+\newblock RadGraph-XL: A Large-Scale Expert-Annotated Dataset for Entity and Relation Extraction from Radiology Reports.
+\newblock In \emph{Findings of ACL}.
+
+\bibitem{zhao2024ratescore}
+Weike Zhao, Chaoyi Wu, Xiaoman Zhang, Ya~Zhang, Yanfeng Wang, and Weidi Xie. 2024.
+\newblock RaTEScore: A Metric for Radiology Report Generation.
+\newblock In \emph{Proceedings of EMNLP}.
+
+\bibitem{dettmers2023qlora}
+Tim Dettmers, Artidoro Pagnoni, Ari Holtzman, and Luke Zettlemoyer. 2023.
+\newblock QLoRA: Efficient Finetuning of Quantized LLMs.
+\newblock In \emph{NeurIPS}.
+
+
+\bibitem{dosovitskiy2020vit}
+Alexey Dosovitskiy, Lucas Beyer, Alexander Kolesnikov, et~al. 2021.
+\newblock An Image is Worth 16x16 Words: Transformers for Image Recognition at Scale.
+\newblock In \emph{ICLR}.
+
+\bibitem{jia2021align}
+Chao Jia, Yinfei Yang, Ye~Xia, et~al. 2021.
+\newblock Scaling Up Visual and Vision-Language Representation Learning with Noisy Text Supervision.
+\newblock In \emph{ICML}. PMLR, 4904--4916.
+
+\bibitem{tan2019efficientnet}
+Mingxing Tan and Quoc~V. Le. 2019.
+\newblock EfficientNet: Rethinking Model Scaling for Convolutional Neural Networks.
+\newblock In \emph{ICML}. PMLR, 6105--6114.
+
+\bibitem{devlin2019bert}
+Jacob Devlin, Ming-Wei Chang, Kenton Lee, and Kristina Toutanova. 2019.
+\newblock BERT: Pre-training of Deep Bidirectional Transformers for Language Understanding.
+\newblock In \emph{NAACL-HLT}. 4171--4186.
+
+\bibitem{li2022blip}
+Junnan Li, Dongxu Li, Caiming Xiong, and Steven Hoi. 2022.
+\newblock BLIP: Bootstrapping Language-Image Pre-training for Unified Vision-Language Understanding and Generation.
+\newblock In \emph{ICML}. PMLR, 12888--12900.
+
+\bibitem{chen2023pali}
+Xi~Chen, Xiao Wang, Soravit Changpinyo, et~al. 2023.
+\newblock PaLI: A Jointly-Scaled Multilingual Language-Image Model.
+\newblock In \emph{ICLR}.
+
+\bibitem{beyer2024paligemma}
+Lucas Beyer, Andreas Steiner, Andr\'{e}~Susano Pinto, et~al. 2024.
+\newblock PaLI-Gemma: A Versatile 3B VLM for Transfer.
+\newblock \emph{arXiv:2407.07726}.
+
+\bibitem{alayrac2022flamingo}
+Jean-Baptiste Alayrac, Jeff Donahue, Pauline Luc, et~al. 2022.
+\newblock Flamingo: a Visual Language Model for Few-Shot Learning.
+\newblock In \emph{NeurIPS}.
+
+\bibitem{chiang2023vicuna}
+Wei-Lin Chiang, Zhuohan Li, Zi~Lin, et~al. 2023.
+\newblock Vicuna: An Open-Source Chatbot Impressing GPT-4 with 90\%* ChatGPT Quality.
+\newblock \url{https://lmsys.org/blog/2023-03-30-vicuna/}.
+
+\bibitem{liu2023improved}
+Haotian Liu, Chunyuan Li, Yuheng Li, and Yong~Jae Lee. 2023.
+\newblock Improved Baselines with Visual Instruction Tuning.
+\newblock \emph{arXiv:2310.03744}.
+
+\bibitem{bai2023qwenvl}
+Jinze Bai, Shuai Bai, Shusheng Yang, et~al. 2023.
+\newblock Qwen-VL: A Versatile Vision-Language Model for Understanding, Localization, Text Reading, and Beyond.
+\newblock \emph{arXiv:2308.12966}.
+
+\bibitem{wang2024qwen2vl}
+Peng Wang, Shuai Bai, Sinan Tan, et~al. 2024.
+\newblock Qwen2-VL: Enhancing Vision-Language Model's Perception of the World at Any Resolution.
+\newblock \emph{arXiv:2409.12191}.
+
+\bibitem{chen2024internvl}
+Zhe Chen, Jiannan Wu, Wenhai Wang, et~al. 2024.
+\newblock InternVL: Scaling Up Vision Foundation Models and Aligning for Generic Visual-Linguistic Tasks.
+\newblock In \emph{CVPR}. 24185--24198.
+
+\bibitem{abdin2024phi3}
+Marah Abdin, Jyoti Aneja, Hany Awadalla, et~al. 2024.
+\newblock Phi-3 Technical Report: A Highly Capable Language Model Locally on Your Phone.
+\newblock \emph{arXiv:2404.14219}.
+
+\bibitem{openai2023gpt4v}
+OpenAI. 2023.
+\newblock GPT-4V(ision) System Card.
+\newblock \url{https://openai.com/research/gpt-4v-system-card}.
+
+\bibitem{team2023gemini}
+Gemini Team. 2023.
+\newblock Gemini: A Family of Highly Capable Multimodal Models.
+\newblock \emph{arXiv:2312.11805}.
+
+\bibitem{li2019visualbert}
+Liunian~Harold Li, Mark Yatskar, Da~Yin, Cho-Jui Hsieh, and Kai-Wei Chang. 2019.
+\newblock VisualBERT: A Simple and Performant Baseline for Vision and Language.
+\newblock \emph{arXiv:1908.03557}.
+
+\bibitem{lu2019vilbert}
+Jiasen Lu, Dhruv Batra, Devi Parikh, and Stefan Lee. 2019.
+\newblock ViLBERT: Pretraining Task-Agnostic Visiolinguistic Representations for Vision-and-Language Tasks.
+\newblock In \emph{NeurIPS}.
+
+\bibitem{tan2019lxmert}
+Hao Tan and Mohit Bansal. 2019.
+\newblock LXMERT: Learning Cross-Modality Encoder Representations from Transformers.
+\newblock In \emph{EMNLP-IJCNLP}. 5100--5111.
+
+\bibitem{xu2023bridgetower}
+Xiao Xu, Chenfei Wu, Shachar Rosenman, Vasudev Lal, Wanxiang Che, and Nan Duan. 2023.
+\newblock BridgeTower: Building Bridges Between Encoders in Vision-Language Representation Learning.
+\newblock In \emph{AAAI}. 10637--10645.
+
+\bibitem{kim2020proxy}
+Sungyeon Kim, Dongwon Kim, Minsu Cho, and Suha Kwak. 2020.
+\newblock Proxy Anchor Loss for Deep Metric Learning.
+\newblock In \emph{CVPR}. 3238--3247.
+
+\bibitem{papineni2002bleu}
+Kishore Papineni, Salim Roukos, Todd Ward, and Wei-Jing Zhu. 2002.
+\newblock BLEU: A Method for Automatic Evaluation of Machine Translation.
+\newblock In \emph{ACL}. 311--318.
+
+
+\bibitem{lewis2020rag}
+Patrick Lewis, Ethan Perez, Aleksandra Piktus, et~al. 2020.
+\newblock Retrieval-Augmented Generation for Knowledge-Intensive NLP Tasks.
+\newblock In \emph{NeurIPS}.
+
+\end{thebibliography}
+
+\end{document}

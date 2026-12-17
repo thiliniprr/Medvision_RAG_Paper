@@ -1,0 +1,27 @@
+__pycache__/
+*.pyc
+runs/
+runs_smoke/
+slurm_logs/
+logs/
+*.log
+slurm-*.out
+current.md5
+# Predictions and any files containing MIMIC-CXR report text must never be
+# committed: the MIMIC-CXR data use agreement forbids redistribution.
+predictions_*.csv
+*.jsonl
+roihu_eval_dirs.tar.gz
+.cache/
+*.aux
+*.bbl
+*.blg
+*.out
+*.toc
+best_model/
+stage1_alignment/
+faiss_index/
+*.safetensors
+*.bin
+results_grid/
+results_base_retrieval/

@@ -1,0 +1,11 @@
+# Clinical-metric scoring environment for score_clinical.py
+# (RadGraph-XL and RaTEScore). Keep this SEPARATE from the main
+# environment: radgraph requires the exact pins below.
+# Python 3.10 or 3.11.
+torch==2.2.1
+transformers==4.39.0
+huggingface_hub==0.23.5
+numpy==1.26.4
+tokenizers>=0.15,<0.20
+radgraph
+RaTEScore
